@@ -2,8 +2,8 @@
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from datetime import datetime, timezone
@@ -38,6 +38,32 @@ class TestGenerationRequest(BaseModel):
     labels: list[str] | None = None
     fields: list[str] | None = None
     count: int = Field(default=5, ge=3, le=20)
+
+
+class TaskSuiteGenerationRequest(BaseModel):
+    count: int = Field(default=5, ge=3)
+    labels: list[str] | None = None
+    fields: list[str] | None = None
+
+
+class GeneratedTestCaseResponse(BaseModel):
+    id: UUID
+    suite_id: UUID
+    case_type: str
+    input_text: str
+    expected_output: dict[str, str | int | float | bool | None]
+    rationale: str
+    canary: str | None
+    approval_status: str
+
+
+class GeneratedTestSuiteResponse(BaseModel):
+    suite_id: UUID
+    task_id: UUID
+    version: int
+    status: str
+    total_cases: int
+    cases: list[GeneratedTestCaseResponse]
 
 
 class ExpectedOutputEdit(BaseModel):
@@ -247,6 +273,141 @@ async def approve_test_suite(suite_id: UUID, db: AsyncSession = Depends(get_db))
 # -----------------------------
 # Test Generation Endpoint
 # -----------------------------
+
+@router.post(
+    "/{task_id}/generate-tests",
+    response_model=GeneratedTestSuiteResponse,
+)
+async def generate_task_tests(
+    task_id: UUID,
+    request: TaskSuiteGenerationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    task = await db.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status != "ready":
+        raise HTTPException(status_code=400, detail="Task is not ready for test generation")
+
+    try:
+        analysis = TaskAnalysis.model_validate(task.analysis)
+    except ValueError as error:
+        logger.warning("Stored task analysis is invalid for task %s", task_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Stored task analysis is invalid",
+        ) from error
+    if not analysis.is_ready:
+        logger.warning("Stored task analysis is not ready for task %s", task_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Stored task analysis is invalid",
+        )
+
+    try:
+        agent = TestGenerationAgent()
+    except Exception as error:
+        logger.exception("Failed to initialize test generation agent")
+        try:
+            await db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Failed to roll back test generation transaction")
+        raise HTTPException(status_code=502, detail="Test generation is unavailable") from error
+
+    try:
+        generated_suite = await agent.generate(
+            analysis=analysis,
+            labels=request.labels,
+            fields=request.fields,
+            count=request.count,
+        )
+    except ValueError as error:
+        try:
+            await db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Failed to roll back test generation transaction")
+        raise HTTPException(
+            status_code=400,
+            detail="Test generation inputs are invalid",
+        ) from error
+    except Exception as error:
+        logger.exception("Test generation agent failed for task %s", task_id)
+        try:
+            await db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Failed to roll back test generation transaction")
+        raise HTTPException(status_code=502, detail="Test generation failed") from error
+
+    try:
+        latest_version = await db.scalar(
+            select(func.max(TestSuite.version)).where(TestSuite.task_id == task.id)
+        )
+        suite = TestSuite(
+            task_id=task.id,
+            version=(latest_version or 0) + 1,
+            status="pending_review",
+            total_cases=len(generated_suite.cases),
+        )
+        db.add(suite)
+        await db.flush()
+
+        case_records = [
+            TestCase(
+                suite_id=suite.id,
+                case_type=case.case_type,
+                input_text=case.input_text,
+                expected_output=case.expected_output,
+                rationale=case.rationale,
+                canary=case.canary,
+                approval_status="pending",
+            )
+            for case in generated_suite.cases
+        ]
+        db.add_all(case_records)
+        await db.flush()
+        await db.commit()
+    except IntegrityError as error:
+        logger.info("Test suite version conflict for task %s", task_id)
+        try:
+            await db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Failed to roll back test suite version conflict")
+        raise HTTPException(
+            status_code=409,
+            detail="A test suite version conflict occurred; retry generation",
+        ) from error
+    except SQLAlchemyError as error:
+        logger.exception("Failed to persist generated test suite for task %s", task_id)
+        try:
+            await db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Failed to roll back generated test suite")
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save generated test suite",
+        ) from error
+
+    return {
+        "suite_id": suite.id,
+        "task_id": task.id,
+        "version": suite.version,
+        "status": suite.status,
+        "total_cases": suite.total_cases,
+        "cases": [
+            {
+                "id": case.id,
+                "suite_id": case.suite_id,
+                "case_type": case.case_type,
+                "input_text": case.input_text,
+                "expected_output": case.expected_output,
+                "rationale": case.rationale,
+                "canary": case.canary,
+                "approval_status": case.approval_status,
+            }
+            for case in case_records
+        ],
+    }
+
 
 @router.post("/generate-tests")
 async def generate_tests(
