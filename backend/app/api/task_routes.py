@@ -1,7 +1,9 @@
 
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from datetime import datetime, timezone
@@ -18,6 +20,7 @@ router = APIRouter(
     prefix="/api/tasks",
     tags=["Task Analysis"]
 )
+logger = logging.getLogger(__name__)
 
 
 # -----------------------------
@@ -62,26 +65,34 @@ async def analyze_task(request: TaskRequest, db: AsyncSession = Depends(get_db))
             else "unsupported" if result.category == "unsupported"
             else "needs_clarification"
         )
+        analysis = result.model_dump(mode="json")
         task = Task(
             task_text=request.task,
             category=result.category,
             task_summary=result.task_summary,
             requirements=result.requirements,
-            analysis=result.model_dump(),
+            analysis=analysis,
             status=persisted_status,
         )
         db.add(task)
-        await db.commit()
-        await db.refresh(task)
+        try:
+            await db.commit()
+            await db.refresh(task)
+        except SQLAlchemyError as error:
+            logger.exception("Failed to persist task analysis")
+            try:
+                await db.rollback()
+            except SQLAlchemyError:
+                logger.exception("Failed to roll back task analysis transaction")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to save task analysis",
+            ) from error
 
         return {
             "task_id": str(task.id),
-            "status": (
-                "ready" if result.is_ready
-                else "unsupported" if result.category == "unsupported"
-                else "needs_clarification"
-            ),
-            "analysis": result.model_dump()
+            "status": task.status,
+            "analysis": analysis,
         }
 
     except ValueError as error:
